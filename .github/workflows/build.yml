@@ -1,0 +1,237 @@
+name: Build 13T boot image
+
+# 一条流水线：kernel → package → firmware → payload → bootimg
+# 产物：boot.img（可 fastboot 刷 boot_b）+ payload.img + 全部日志
+#
+# runner 说明（这个仓库的 macOS runner 分配不到，所以做成可选）：
+#   macos-26 / macos-15 / macos-14  → 走 Xcode 路线（作者验证过的）
+#   ubuntu-24.04                    → 走 Linux 工具链（setup-toolchain.py 自己编 clang，慢但可用）
+# 如果报 "job was not acquired by Runner"，就换成另一个值重跑。
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: '机器类型'
+        type: choice
+        default: macos-26
+        options:
+          - macos-26
+          - macos-15
+          - macos-14
+          - ubuntu-24.04
+      defconfig:
+        description: 'defconfig'
+        default: oneplus13t_defconfig
+        required: true
+      run_tests:
+        description: '跑上游契约测试'
+        type: choice
+        default: 'false'
+        options: ['true', 'false']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 350
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: 取设备仓（含子模块）
+        uses: actions/checkout@v4
+        with:
+          repository: IssacL04/UniXNU-Pagani_SM8750
+          path: device
+          submodules: recursive
+          persist-credentials: false
+
+      - name: 读 builder 的 pin
+        id: pin
+        run: |
+          rev=$(cat device/upstream.rev)
+          echo "pin: $rev"
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::upstream.rev 不是 40 位 commit"; exit 1; }
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - name: 取 builder（UniXNU_Enc3l）
+        uses: actions/checkout@v4
+        with:
+          repository: IssacL04/UniXNU_Enc3l
+          ref: ${{ steps.pin.outputs.rev }}
+          path: main
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # ---------- macOS 路线 ----------
+      - name: 装工具（macOS）
+        if: runner.os == 'macOS'
+        run: |
+          brew install cmake ninja unifdef llvm mtools openssl@3 dtc
+          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          echo "OPENSSL_PREFIX=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+
+      # ---------- Linux 路线 ----------
+      - name: 装依赖（Linux）
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential git python3-dev libssl-dev zlib1g-dev \
+            libbsd-dev uuid-dev cmake ninja-build mtools device-tree-compiler lz4 unzip
+          echo "OPENSSL_PREFIX=/usr" >> "$GITHUB_ENV"
+
+      - name: 装 Linux 工具链（Linux，会自己编 clang，30～60 分钟）
+        if: runner.os == 'Linux'
+        run: |
+          sudo python3 main/scripts/linux/setup-toolchain.py --print-packages || true
+          sudo python3 main/scripts/linux/setup-toolchain.py 2>&1 | tail -40
+          python3 main/scripts/linux/setup-toolchain.py --check || true
+
+      - name: 取 UEFI 树（Mu-Silicium）
+        run: |
+          git clone --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/Project-Silicium/Mu-Silicium.git uefi || true
+          ls uefi/Platforms 2>/dev/null | head -20 || echo "UEFI 树没取到，后续 firmware 步骤会红"
+
+      - name: 解析 profile + 拉固定源码
+        working-directory: main
+        run: |
+          ./unixnu defconfig ${{ inputs.defconfig }} -D ../device
+          ./unixnu fetch xnu libplatform libdispatch AvailabilityVersions libpthread corecrypto-2023 IOStorageFamily
+          ./unixnu tree
+          OUT="$PWD/out/oneplus13t/ipados-17.7.11-21H461/oneplus13t"
+          mkdir -p "$OUT/logs"
+          echo "UNIXNU_OUTDIR=$OUT" >> "$GITHUB_ENV"
+          echo "UNIXNU_TREE=$OUT/tree" >> "$GITHUB_ENV"
+          echo "PYTHONPATH=$PWD/scripts" >> "$GITHUB_ENV"
+          ./unixnu status --json > "$OUT/status.json" || true
+          df -h / | tail -1
+
+      - name: 契约测试（可选）
+        if: inputs.run_tests == 'true'
+        working-directory: main
+        run: |
+          set +e
+          python3 ../device/scripts/test-format2.py --device ../device
+          python3 scripts/porting-record.py check --device ../device
+          python3 ../device/scripts/test-kernel-source.py
+          python3 ../device/scripts/test-bootimg.py
+          python3 ../device/scripts/test-ram-data.py
+          echo "（跑完即止，红绿都记日志）"
+
+      - name: 取 IPSW 并准备 ABI / 信任输入
+        working-directory: main
+        run: |
+          ./unixnu ipsw fetch AppleLogo KernelCache OS Cryptex1,SystemOS StaticTrustCache Cryptex1,SystemTrustCache \
+            2>&1 | tee "$UNIXNU_OUTDIR/logs/ipsw.log"
+          python3 "$UNIXNU_TREE/scripts/audit-stage7-display.py" out/ipsw/21H461/kernelcache.decompressed || true
+          python3 ../device/scripts/prepare-ufs-policies.py --tree "$UNIXNU_TREE" \
+            --inputs out/ipsw/21H461 --openssl-prefix "$OPENSSL_PREFIX" \
+            2>&1 | tee "$UNIXNU_OUTDIR/logs/policies.log"
+          python3 ../device/scripts/prepare-original-trust.py --tree "$UNIXNU_TREE" \
+            --inputs out/ipsw/21H461 --output "$UNIXNU_OUTDIR/original-static-system.bundle" \
+            2>&1 | tee "$UNIXNU_OUTDIR/logs/trust.log"
+          df -h / | tail -1
+
+      - name: 准备 RAM Data 种子
+        working-directory: main
+        run: |
+          sudo "$(command -v python3)" ../device/scripts/prepare-ram-data.py --tree "$UNIXNU_TREE" \
+            --source out/ipsw/21H461/044-76040-038.dmg \
+            --systemos out/ipsw/21H461/044-76034-038.dmg \
+            --output "$UNIXNU_OUTDIR/ram-data" --config "$UNIXNU_OUTDIR/.config" \
+            2>&1 | tee "$UNIXNU_OUTDIR/logs/ram-data.log"
+
+      - name: 编 XNU + prelink
+        working-directory: main
+        run: |
+          ./unixnu kernel -j 3 2>&1 | tee "$UNIXNU_OUTDIR/logs/kernel.log"
+          ls -l "$UNIXNU_OUTDIR/kernel/" || true
+
+      - name: 编 UniXNU.efi（package）
+        working-directory: main
+        run: |
+          ./unixnu build package 2>&1 | tee "$UNIXNU_OUTDIR/logs/package.log" || \
+            ./unixnu package 2>&1 | tee -a "$UNIXNU_OUTDIR/logs/package.log"
+
+      - name: 编 UEFI 固件（13T 平台包）
+        working-directory: main
+        run: |
+          set +e
+          ./unixnu build firmware --uefi ../uefi 2>&1 | tee "$UNIXNU_OUTDIR/logs/firmware.log"
+          echo "firmware rc=$?"
+          for p in ../device/patches/uefi-mu-silicium-oneplus13t.patch \
+                   ../device/patches/uefi/uefi-mu-silicium-oneplus13t.patch; do
+            if [ -f "$p" ]; then
+              echo "尝试应用 $p"
+              git -C ../uefi apply "$p" && ./unixnu build firmware --uefi ../uefi 2>&1 | tee -a "$UNIXNU_OUTDIR/logs/firmware.log"
+            fi
+          done
+          find ../uefi/Build -name '*.fd' 2>/dev/null | head
+
+      - name: 打 payload
+        working-directory: main
+        env:
+          UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          if [ -z "${UNIXNU_UNIQUE_CHIP_ID:-}" ]; then
+            export UNIXNU_UNIQUE_CHIP_ID="$(openssl rand -hex 8)"
+            echo "自动生成平台种子: $UNIXNU_UNIQUE_CHIP_ID"
+          fi
+          echo "UNIXNU_UNIQUE_CHIP_ID=$UNIXNU_UNIQUE_CHIP_ID" >> "$GITHUB_ENV"
+          ./unixnu build payload 2>&1 | tee "$UNIXNU_OUTDIR/logs/payload.log" || \
+            ./unixnu payload 2>&1 | tee -a "$UNIXNU_OUTDIR/logs/payload.log"
+          ls -l "$UNIXNU_OUTDIR/payload/" 2>/dev/null || true
+
+      - name: 打 boot.img
+        working-directory: main
+        run: |
+          ./unixnu bootimg 2>&1 | tee "$UNIXNU_OUTDIR/logs/bootimg.log"
+          python3 - "$UNIXNU_OUTDIR" <<'PY'
+          import json,os,sys
+          out=sys.argv[1]
+          p=os.path.join(out,'boot','boot.json')
+          if os.path.exists(p):
+              d=json.load(open(p))
+              print(json.dumps(d,indent=2,ensure_ascii=False))
+              if d.get('ramdisk_bytes',0)==0:
+                  print("::warning::ramdisk_bytes 为 0 —— payload 没进 boot.img")
+          else:
+              print("没有 boot.json，看 bootimg 日志")
+          PY
+
+      - name: 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 13t-boot-${{ github.run_number }}-${{ inputs.runner }}
+          path: |
+            main/out/oneplus13t/ipados-17.7.11-21H461/oneplus13t/boot/**
+            main/out/oneplus13t/ipados-17.7.11-21H461/oneplus13t/payload/**
+            main/out/oneplus13t/ipados-17.7.11-21H461/oneplus13t/kernel/**
+            main/out/oneplus13t/ipados-17.7.11-21H461/oneplus13t/logs/**
+            main/out/oneplus13t/ipados-17.7.11-21H461/oneplus13t/status.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: 摘要
+        if: always()
+        run: |
+          {
+            echo "## 13T 构建（${{ inputs.runner }}）"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "|---|---|"
+            echo "| 平台种子 | ${UNIXNU_UNIQUE_CHIP_ID:-未生成} |"
+            echo "| boot.img | $(ls -lh "$UNIXNU_OUTDIR/boot/boot.img" 2>/dev/null | awk '{print $5}') |"
+            echo "| sha256 | $(shasum -a 256 "$UNIXNU_OUTDIR/boot/boot.img" 2>/dev/null | cut -d' ' -f1) |"
+          } >> $GITHUB_STEP_SUMMARY
